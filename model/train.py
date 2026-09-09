@@ -1,9 +1,12 @@
 import pandas as pd
+import numpy as np
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix
+from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix, precision_recall_fscore_support
 from xgboost import XGBClassifier
-import joblib, os
+import joblib, json, os
+import sklearn, xgboost
+from datetime import datetime, timezone
 
 DATA_PATH = os.getenv('DATA_PATH', 'data/creditcard.csv')
 OUTPUT_DIR = os.getenv('MODEL_OUTPUT_DIR', 'model')
@@ -55,9 +58,30 @@ imp = pd.DataFrame({'feature':feature_cols, 'importance':model.feature_importanc
 for _, r in imp.head(10).iterrows():
     print(f"   {r['feature']}: {r['importance']:.4f}")
 
-# ── SAVE ──
+# ── SAVE + METADATA ──
 print("\nSaving model...")
+precision, recall, f1, _ = precision_recall_fscore_support(y_test, y_pred, average='binary')
+metadata = {
+    'model_type':'XGBClassifier',
+    'trained_at':datetime.now(timezone.utc).isoformat(),
+    'features':feature_cols,
+    'scaled_features':['Amount','Time'],
+    'n_features':len(feature_cols),
+    'threshold':0.5,
+    'metrics':{'auc_roc':round(float(auc_roc),4),'precision':round(float(precision),4),'recall':round(float(recall),4),'f1':round(float(f1),4),'fpr':round(float(cm[0,1]/(cm[0,0]+cm[0,1])),6)},
+    'n_estimators':100,'max_depth':6,'learning_rate':0.1,'scale_pos_weight':round(float(scale_pos_weight),2),
+    'train_size':int(len(X_train)),'test_size':int(len(X_test)),'fraud_rate_train':round(float(y_train.mean()),6),
+    'versions':{'xgboost':xgboost.__version__,'scikit-learn':sklearn.__version__,'pandas':pd.__version__,'numpy':np.__version__}
+}
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 joblib.dump(model, os.path.join(OUTPUT_DIR, 'fraud_model.pkl'))
 joblib.dump(scaler, os.path.join(OUTPUT_DIR, 'scaler.pkl'))
-print(f"   Saved -> {OUTPUT_DIR}/fraud_model.pkl, {OUTPUT_DIR}/scaler.pkl")
+with open(os.path.join(OUTPUT_DIR, 'metadata.json'),'w') as f:
+    json.dump(metadata, f, indent=2)
+
+# contract check
+_scaler = joblib.load(os.path.join(OUTPUT_DIR, 'scaler.pkl'))
+_model = joblib.load(os.path.join(OUTPUT_DIR, 'fraud_model.pkl'))
+assert list(_scaler.feature_names_in_) == metadata['scaled_features']
+assert list(_model.get_booster().feature_names) == metadata['features']
+print("   Contract OK ✅")
