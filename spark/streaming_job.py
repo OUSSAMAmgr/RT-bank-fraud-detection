@@ -14,6 +14,7 @@ from pyspark.sql.types import (
     IntegerType
 )
 
+from kafka import KafkaProducer
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import execute_batch
@@ -36,6 +37,9 @@ KAFKA_BOOTSTRAP_SERVERS = os.getenv(
 )
 KAFKA_TOPIC_INPUT = os.getenv(
     'KAFKA_TOPIC_TRANSACTIONS', 'raw_transactions'
+)
+KAFKA_TOPIC_ALERTS = os.getenv(
+    'KAFKA_TOPIC_ALERTS', 'fraud_alerts'
 )
 
 MODEL_PATH = os.getenv(
@@ -361,6 +365,116 @@ class DatabaseManager:
 
 
 # ═══════════════════════════════════════════════════════════════
+# ALERT PRODUCER
+# ═══════════════════════════════════════════════════════════════
+
+class AlertProducer:
+
+    def __init__(self):
+        self.producer = None
+
+    def connect(self, retries=10, wait=5):
+
+        for attempt in range(
+            1,
+            retries + 1
+        ):
+
+            try:
+
+                self.producer = KafkaProducer(
+                    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                    value_serializer=lambda v:
+                        json.dumps(v).encode('utf-8')
+                )
+
+                log.info(
+                    "✅ Alert producer connected to Kafka"
+                )
+
+                return self
+
+            except Exception as e:
+
+                log.warning(
+                    f"Alert producer not ready: {e}. "
+                    f"Waiting {wait}s..."
+                )
+
+                time.sleep(wait)
+
+        raise RuntimeError(
+            "Could not connect alert producer to Kafka"
+        )
+
+    def send_alert(
+        self,
+        transaction: dict
+    ):
+
+        try:
+
+            alert = {
+                'alert_id':
+                    f"ALERT-{time.time_ns()}",
+
+                'transaction_id':
+                    transaction['transaction_id'],
+
+                'timestamp':
+                    time.time(),
+
+                'fraud_probability':
+                    transaction['fraud_probability'],
+
+                'amount':
+                    transaction['amount'],
+
+                'merchant_id':
+                    transaction['merchant_id'],
+
+                'country':
+                    transaction['country'],
+
+                'card_last_four':
+                    transaction['card_last_four'],
+
+                'severity':
+                    self._get_severity(
+                        transaction[
+                            'fraud_probability'
+                        ]
+                    )
+            }
+
+            self.producer.send(
+                KAFKA_TOPIC_ALERTS,
+                value=alert
+            )
+
+        except Exception as e:
+
+            log.error(
+                f"❌ Alert send error: {e}"
+            )
+
+    @staticmethod
+    def _get_severity(p: float) -> str:
+
+        if p >= 0.9:
+            return 'CRITICAL'
+
+        elif p >= 0.7:
+            return 'HIGH'
+
+        elif p >= 0.5:
+            return 'MEDIUM'
+
+        else:
+            return 'LOW'
+
+
+# ═══════════════════════════════════════════════════════════════
 # KAFKA MESSAGE SCHEMA
 # ═══════════════════════════════════════════════════════════════
 
@@ -538,7 +652,8 @@ def score_features(
 def run_streaming(
     spark,
     model_manager,
-    db_manager
+    db_manager,
+    alert_producer
 ):
 
     schema = get_transaction_schema()
@@ -618,7 +733,8 @@ def run_streaming(
                     df,
                     batch_id,
                     model_manager,
-                    db_manager
+                    db_manager,
+                    alert_producer
                 )
         )
         .trigger(
@@ -644,7 +760,8 @@ def process_batch(
     batch_df,
     batch_id: int,
     model_manager,
-    db_manager: DatabaseManager
+    db_manager: DatabaseManager,
+    alert_producer: AlertProducer
 ):
 
     batch_start = time.time()
@@ -693,6 +810,45 @@ def process_batch(
         f"{fraud_count} fraud "
         f"({fraud_rate * 100:.2f}%)"
     )
+
+    # ── FRAUD ALERTS → KAFKA ──────────────────────────────────
+
+    fraud_rows = pdf[
+        pdf['is_fraud_predicted'] == True
+    ]
+
+    for _, row in fraud_rows.iterrows():
+
+        alert_producer.send_alert(
+            {
+                'transaction_id':
+                    row['transaction_id'],
+
+                'fraud_probability':
+                    float(
+                        row['fraud_probability']
+                    ),
+
+                'amount':
+                    float(row['Amount']),
+
+                'merchant_id':
+                    row['merchant_id'],
+
+                'country':
+                    row['country'],
+
+                'card_last_four':
+                    row['card_last_four']
+            }
+        )
+
+    if fraud_count > 0:
+
+        log.info(
+            f"   🚨 Sent "
+            f"{fraud_count} alerts to Kafka"
+        )
 
     # ── HIGH CONFIDENCE LOGGING ───────────────────────────────
 
@@ -814,6 +970,13 @@ def main():
 
     db_manager.create_tables()
 
+    # ── CONNECT ALERT PRODUCER ───────────────────────────────
+
+    alert_producer = (
+        AlertProducer()
+        .connect()
+    )
+
     # ── CREATE SPARK SESSION ─────────────────────────────────
 
     spark = create_spark_session()
@@ -823,7 +986,8 @@ def main():
     query = run_streaming(
         spark,
         model_manager,
-        db_manager
+        db_manager,
+        alert_producer
     )
 
     log.info(
