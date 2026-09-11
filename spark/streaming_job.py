@@ -15,6 +15,8 @@ from pyspark.sql.types import (
 )
 
 from dotenv import load_dotenv
+import psycopg2
+from psycopg2.extras import execute_batch
 
 
 # ── LOGGING ───────────────────────────────────────────────────
@@ -49,6 +51,22 @@ FRAUD_THRESHOLD = float(os.getenv(
 BATCH_INTERVAL = int(os.getenv(
     'SPARK_BATCH_INTERVAL', '5'
 ))
+
+POSTGRES_HOST = os.getenv(
+    'POSTGRES_HOST', 'postgres'
+)
+POSTGRES_PORT = os.getenv(
+    'POSTGRES_PORT', '5432'
+)
+POSTGRES_DB = os.getenv(
+    'POSTGRES_DB', 'fraud_detection'
+)
+POSTGRES_USER = os.getenv(
+    'POSTGRES_USER', 'fraud_user'
+)
+POSTGRES_PASSWORD = os.getenv(
+    'POSTGRES_PASSWORD', 'fraud_pass'
+)
 
 
 # ── FEATURE CONTRACT ──────────────────────────────────────────
@@ -168,6 +186,178 @@ class ModelManager:
         )
 
         return self
+
+
+# ═══════════════════════════════════════════════════════════════
+# DATABASE MANAGER
+# ═══════════════════════════════════════════════════════════════
+
+class DatabaseManager:
+
+    def __init__(self):
+        self.conn = None
+        self.cursor = None
+
+    def connect(self, retries=10, wait=5):
+
+        for attempt in range(
+            1,
+            retries + 1
+        ):
+
+            try:
+
+                log.info(
+                    f"🗄️ Connecting to PostgreSQL "
+                    f"(attempt {attempt}/{retries})"
+                )
+
+                self.conn = psycopg2.connect(
+                    host=POSTGRES_HOST,
+                    port=POSTGRES_PORT,
+                    dbname=POSTGRES_DB,
+                    user=POSTGRES_USER,
+                    password=POSTGRES_PASSWORD,
+                    connect_timeout=10
+                )
+
+                self.cursor = self.conn.cursor()
+
+                log.info(
+                    "✅ Connected to PostgreSQL"
+                )
+
+                return self
+
+            except Exception as e:
+
+                log.warning(
+                    f"   DB not ready: {e}. "
+                    f"Waiting {wait}s..."
+                )
+
+                time.sleep(wait)
+
+        raise RuntimeError(
+            "Could not connect to PostgreSQL"
+        )
+
+    def create_tables(self):
+
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS transactions (
+                id SERIAL PRIMARY KEY,
+                transaction_id VARCHAR(20) UNIQUE,
+                processed_at TIMESTAMP DEFAULT NOW(),
+                amount DOUBLE PRECISION,
+                fraud_probability DOUBLE PRECISION,
+                is_fraud_predicted BOOLEAN,
+                is_fraud_ground_truth INTEGER,
+                merchant_id VARCHAR(20),
+                card_last_four VARCHAR(4),
+                country VARCHAR(2),
+                processing_time_ms DOUBLE PRECISION
+            );
+
+            CREATE TABLE IF NOT EXISTS fraud_alerts (
+                id SERIAL PRIMARY KEY,
+                transaction_id VARCHAR(20),
+                alerted_at TIMESTAMP DEFAULT NOW(),
+                fraud_probability DOUBLE PRECISION,
+                amount DOUBLE PRECISION,
+                merchant_id VARCHAR(20),
+                country VARCHAR(2)
+            );
+
+            CREATE TABLE IF NOT EXISTS batch_metrics (
+                id SERIAL PRIMARY KEY,
+                batch_id BIGINT,
+                processed_at TIMESTAMP DEFAULT NOW(),
+                batch_size INTEGER,
+                fraud_count INTEGER,
+                fraud_rate DOUBLE PRECISION,
+                processing_ms DOUBLE PRECISION
+            );
+        """)
+
+        self.conn.commit()
+
+        log.info(
+            "✅ Database tables ready"
+        )
+
+    def insert_transactions(self, records: list):
+
+        if not records:
+            return
+
+        try:
+
+            execute_batch(self.cursor, """
+                INSERT INTO transactions (transaction_id, amount, fraud_probability, is_fraud_predicted, is_fraud_ground_truth, merchant_id, card_last_four, country, processing_time_ms)
+                VALUES (%(transaction_id)s, %(amount)s, %(fraud_probability)s, %(is_fraud_predicted)s, %(is_fraud_ground_truth)s, %(merchant_id)s, %(card_last_four)s, %(country)s, %(processing_time_ms)s)
+                ON CONFLICT (transaction_id) DO UPDATE SET 
+                fraud_probability = EXCLUDED.fraud_probability, 
+                is_fraud_predicted = EXCLUDED.is_fraud_predicted,
+                processed_at = NOW(),
+                amount = EXCLUDED.amount
+                """, records, page_size=500)
+
+            self.conn.commit()
+
+        except Exception as e:
+
+            self.conn.rollback()
+
+            log.error(
+                f"❌ DB insert error: {e}"
+            )
+
+    def insert_batch_metric(
+        self,
+        batch_id,
+        batch_size,
+        fraud_count,
+        processing_ms
+    ):
+
+        try:
+
+            fraud_rate = (
+                fraud_count / batch_size
+                if batch_size > 0
+                else 0
+            )
+
+            self.cursor.execute(
+                """
+                INSERT INTO batch_metrics (
+                    batch_id,
+                    batch_size,
+                    fraud_count,
+                    fraud_rate,
+                    processing_ms
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    batch_id,
+                    batch_size,
+                    fraud_count,
+                    fraud_rate,
+                    processing_ms
+                )
+            )
+
+            self.conn.commit()
+
+        except Exception as e:
+
+            self.conn.rollback()
+
+            log.error(
+                f"❌ Batch metric insert error: {e}"
+            )
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -347,7 +537,8 @@ def score_features(
 
 def run_streaming(
     spark,
-    model_manager
+    model_manager,
+    db_manager
 ):
 
     schema = get_transaction_schema()
@@ -426,7 +617,8 @@ def run_streaming(
                 process_batch(
                     df,
                     batch_id,
-                    model_manager
+                    model_manager,
+                    db_manager
                 )
         )
         .trigger(
@@ -451,7 +643,8 @@ def run_streaming(
 def process_batch(
     batch_df,
     batch_id: int,
-    model_manager
+    model_manager,
+    db_manager: DatabaseManager
 ):
 
     batch_start = time.time()
@@ -526,9 +719,63 @@ def process_batch(
                 f"{row['country']}"
             )
 
+    # ── ALL TRANSACTIONS → POSTGRESQL ─────────────────────────
+
     batch_elapsed_ms = (
         time.time() - batch_start
     ) * 1000
+
+    records = [
+        {
+            'transaction_id':
+                row['transaction_id'],
+
+            'amount':
+                float(row['Amount']),
+
+            'fraud_probability':
+                float(
+                    row['fraud_probability']
+                ),
+
+            'is_fraud_predicted':
+                bool(
+                    row['is_fraud_predicted']
+                ),
+
+            'is_fraud_ground_truth':
+                int(
+                    row['is_fraud_ground_truth']
+                ),
+
+            'merchant_id':
+                row['merchant_id'],
+
+            'card_last_four':
+                row['card_last_four'],
+
+            'country':
+                row['country'],
+
+            'processing_time_ms':
+                batch_elapsed_ms
+        }
+
+        for _, row in pdf.iterrows()
+    ]
+
+    db_manager.insert_transactions(
+        records
+    )
+
+    # ── BATCH METRICS → POSTGRESQL ────────────────────────────
+
+    db_manager.insert_batch_metric(
+        batch_id,
+        batch_size,
+        fraud_count,
+        batch_elapsed_ms
+    )
 
     log.info(
         f"   Total batch time : "
@@ -558,6 +805,15 @@ def main():
         ).load()
     )
 
+    # ── CONNECT TO POSTGRES ──────────────────────────────────
+
+    db_manager = (
+        DatabaseManager()
+        .connect()
+    )
+
+    db_manager.create_tables()
+
     # ── CREATE SPARK SESSION ─────────────────────────────────
 
     spark = create_spark_session()
@@ -566,7 +822,8 @@ def main():
 
     query = run_streaming(
         spark,
-        model_manager
+        model_manager,
+        db_manager
     )
 
     log.info(
