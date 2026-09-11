@@ -1,4 +1,4 @@
-import os, sys, json, subprocess
+import os, sys, json, subprocess, importlib
 from pathlib import Path
 import numpy as np, pandas as pd, joblib, pytest
 
@@ -44,3 +44,19 @@ def model(artifacts):
 @pytest.fixture(scope='session')
 def scaler(artifacts):
     return joblib.load(artifacts / 'scaler.pkl')
+
+
+@pytest.fixture(scope='session')
+def streaming(artifacts):
+    """Import spark/streaming_job.py with env pointing at the temp artifacts."""
+    os.environ['METADATA_PATH'] = str(artifacts / 'metadata.json')
+    os.environ['MODEL_PATH']    = str(artifacts / 'fraud_model.pkl')
+    os.environ['SCALER_PATH']   = str(artifacts / 'scaler.pkl')
+    sys.path.insert(0, str(ROOT / 'spark'))
+    return importlib.import_module('streaming_job')
+
+
+@pytest.fixture(scope='session')
+def producer_mod():
+    sys.path.insert(0, str(ROOT / 'producer'))
+    return importlib.import_module('producer')
