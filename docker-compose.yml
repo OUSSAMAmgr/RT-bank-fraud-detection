@@ -108,9 +108,75 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # ── PRODUCER ──────────────────────────────────────────────
+  producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: fraud-producer
+    networks:
+      - fraud-network
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_TRANSACTIONS: raw_transactions
+      TRANSACTIONS_PER_SECOND: 100
+      DATASET_PATH: /data/creditcard.csv
+      PROMETHEUS_PORT: 8000
+      PRODUCER_SAMPLING_MODE: random
+      DRIFT_CONFIG_PATH: /tmp/drift.json
+    volumes:
+      - ./data:/data:ro
+    ports:
+      - "8000:8000"
+
+  # ── SPARK STREAMING ───────────────────────────────────────
+  spark:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: fraud-spark
+    networks:
+      - fraud-network
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_TRANSACTIONS: raw_transactions
+      KAFKA_TOPIC_ALERTS: fraud_alerts
+      MODEL_PATH: /model/fraud_model.pkl
+      SCALER_PATH: /model/scaler.pkl
+      FRAUD_THRESHOLD: 0.5
+      SPARK_BATCH_INTERVAL: 5
+      PROMETHEUS_PORT: 8001
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: fraud_detection
+      POSTGRES_USER: fraud_user
+      POSTGRES_PASSWORD: fraud_pass
+    volumes:
+      - ./model:/model:ro
+      - spark-checkpoints:/tmp/spark-checkpoints
+    ports:
+      - "4040:4040"     # Spark UI
+      - "8001:8001"     # Prometheus metrics
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/metrics').read()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
 # Add to volumes section (at the bottom of file)
 volumes:
   zookeeper-data:
   zookeeper-log:
   kafka-data:
   postgres-data:
+  spark-checkpoints:
