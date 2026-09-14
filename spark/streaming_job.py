@@ -1,0 +1,1022 @@
+import os
+import json
+import time
+import logging
+import joblib
+import numpy as np
+import pandas as pd
+
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import (
+    StructType, StructField,
+    StringType, DoubleType,
+    IntegerType
+)
+
+from kafka import KafkaProducer
+from dotenv import load_dotenv
+import psycopg2
+from psycopg2.extras import execute_batch
+
+
+# ── LOGGING ───────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)s | %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+log = logging.getLogger(__name__)
+
+
+# ── CONFIG ────────────────────────────────────────────────────
+load_dotenv()
+
+KAFKA_BOOTSTRAP_SERVERS = os.getenv(
+    'KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092'
+)
+KAFKA_TOPIC_INPUT = os.getenv(
+    'KAFKA_TOPIC_TRANSACTIONS', 'raw_transactions'
+)
+KAFKA_TOPIC_ALERTS = os.getenv(
+    'KAFKA_TOPIC_ALERTS', 'fraud_alerts'
+)
+
+MODEL_PATH = os.getenv(
+    'MODEL_PATH', '/model/fraud_model.pkl'
+)
+SCALER_PATH = os.getenv(
+    'SCALER_PATH', '/model/scaler.pkl'
+)
+
+FRAUD_THRESHOLD = float(os.getenv(
+    'FRAUD_THRESHOLD', '0.5'
+))
+BATCH_INTERVAL = int(os.getenv(
+    'SPARK_BATCH_INTERVAL', '5'
+))
+
+POSTGRES_HOST = os.getenv(
+    'POSTGRES_HOST', 'postgres'
+)
+POSTGRES_PORT = os.getenv(
+    'POSTGRES_PORT', '5432'
+)
+POSTGRES_DB = os.getenv(
+    'POSTGRES_DB', 'fraud_detection'
+)
+POSTGRES_USER = os.getenv(
+    'POSTGRES_USER', 'fraud_user'
+)
+POSTGRES_PASSWORD = os.getenv(
+    'POSTGRES_PASSWORD', 'fraud_pass'
+)
+
+
+# ── FEATURE CONTRACT ──────────────────────────────────────────
+# Single source of truth = metadata.json written by model/train.py.
+# Hardcoded list is only a fallback for local runs without artifacts.
+
+METADATA_PATH = os.getenv(
+    'METADATA_PATH', '/model/metadata.json'
+)
+
+V_FEATURES = [f'V{i}' for i in range(1, 29)]
+
+_FALLBACK_FEATURES = (
+    ['Time'] + V_FEATURES + ['Amount']
+)
+
+_FALLBACK_SCALED = [
+    'Amount',
+    'Time'
+]
+
+
+def load_feature_contract(path: str):
+    """Read feature order + scaled columns from training metadata."""
+    try:
+        with open(path) as f:
+            meta = json.load(f)
+
+        features = list(meta['features'])
+        scaled = list(
+            meta.get(
+                'scaled_features',
+                _FALLBACK_SCALED
+            )
+        )
+
+        log.info(
+            f"📜 Feature contract loaded from {path} "
+            f"({len(features)} features, scaled={scaled})"
+        )
+
+        return features, scaled
+
+    except Exception as e:
+        log.warning(
+            f"⚠️ Could not read contract from {path} "
+            f"({e}). Using fallback."
+        )
+
+        return (
+            _FALLBACK_FEATURES,
+            _FALLBACK_SCALED
+        )
+
+
+ALL_FEATURES, SCALED_FEATURES = load_feature_contract(
+    METADATA_PATH
+)
+
+
+# ═══════════════════════════════════════════════════════════════
+# MODEL MANAGER
+# ═══════════════════════════════════════════════════════════════
+
+class ModelManager:
+
+    def __init__(
+        self,
+        model_path,
+        scaler_path,
+        metadata_path=METADATA_PATH
+    ):
+        self.model_path = model_path
+        self.scaler_path = scaler_path
+        self.metadata_path = metadata_path
+
+        self._model = None
+        self._scaler = None
+        self.features = None
+        self.scaled = None
+        self.source = None
+        self.version = None
+
+    def _load_from_disk(self):
+
+        log.info(
+            f"🤖 Local: {self.model_path}"
+        )
+
+        self._model = joblib.load(
+            self.model_path
+        )
+
+        self._scaler = joblib.load(
+            self.scaler_path
+        )
+
+        self.features, self.scaled = (
+            load_feature_contract(
+                self.metadata_path
+            )
+        )
+
+        self.source = 'local'
+        self.version = 'pkl'
+
+    def load(self):
+
+        self._load_from_disk()
+
+        log.info(
+            f"✅ Model ready — "
+            f"source={self.source} "
+            f"version={self.version} "
+            f"features={len(self.features)} "
+            f"scaled={self.scaled}"
+        )
+
+        return self
+
+
+# ═══════════════════════════════════════════════════════════════
+# DATABASE MANAGER
+# ═══════════════════════════════════════════════════════════════
+
+class DatabaseManager:
+
+    def __init__(self):
+        self.conn = None
+        self.cursor = None
+
+    def connect(self, retries=10, wait=5):
+
+        for attempt in range(
+            1,
+            retries + 1
+        ):
+
+            try:
+
+                log.info(
+                    f"🗄️ Connecting to PostgreSQL "
+                    f"(attempt {attempt}/{retries})"
+                )
+
+                self.conn = psycopg2.connect(
+                    host=POSTGRES_HOST,
+                    port=POSTGRES_PORT,
+                    dbname=POSTGRES_DB,
+                    user=POSTGRES_USER,
+                    password=POSTGRES_PASSWORD,
+                    connect_timeout=10
+                )
+
+                self.cursor = self.conn.cursor()
+
+                log.info(
+                    "✅ Connected to PostgreSQL"
+                )
+
+                return self
+
+            except Exception as e:
+
+                log.warning(
+                    f"   DB not ready: {e}. "
+                    f"Waiting {wait}s..."
+                )
+
+                time.sleep(wait)
+
+        raise RuntimeError(
+            "Could not connect to PostgreSQL"
+        )
+
+    def create_tables(self):
+
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS transactions (
+                id SERIAL PRIMARY KEY,
+                transaction_id VARCHAR(20) UNIQUE,
+                processed_at TIMESTAMP DEFAULT NOW(),
+                amount DOUBLE PRECISION,
+                fraud_probability DOUBLE PRECISION,
+                is_fraud_predicted BOOLEAN,
+                is_fraud_ground_truth INTEGER,
+                merchant_id VARCHAR(20),
+                card_last_four VARCHAR(4),
+                country VARCHAR(2),
+                processing_time_ms DOUBLE PRECISION
+            );
+
+            CREATE TABLE IF NOT EXISTS fraud_alerts (
+                id SERIAL PRIMARY KEY,
+                transaction_id VARCHAR(20),
+                alerted_at TIMESTAMP DEFAULT NOW(),
+                fraud_probability DOUBLE PRECISION,
+                amount DOUBLE PRECISION,
+                merchant_id VARCHAR(20),
+                country VARCHAR(2)
+            );
+
+            CREATE TABLE IF NOT EXISTS batch_metrics (
+                id SERIAL PRIMARY KEY,
+                batch_id BIGINT,
+                processed_at TIMESTAMP DEFAULT NOW(),
+                batch_size INTEGER,
+                fraud_count INTEGER,
+                fraud_rate DOUBLE PRECISION,
+                processing_ms DOUBLE PRECISION
+            );
+        """)
+
+        self.conn.commit()
+
+        log.info(
+            "✅ Database tables ready"
+        )
+
+    def insert_transactions(self, records: list):
+
+        if not records:
+            return
+
+        try:
+
+            execute_batch(self.cursor, """
+                INSERT INTO transactions (transaction_id, amount, fraud_probability, is_fraud_predicted, is_fraud_ground_truth, merchant_id, card_last_four, country, processing_time_ms)
+                VALUES (%(transaction_id)s, %(amount)s, %(fraud_probability)s, %(is_fraud_predicted)s, %(is_fraud_ground_truth)s, %(merchant_id)s, %(card_last_four)s, %(country)s, %(processing_time_ms)s)
+                ON CONFLICT (transaction_id) DO UPDATE SET 
+                fraud_probability = EXCLUDED.fraud_probability, 
+                is_fraud_predicted = EXCLUDED.is_fraud_predicted,
+                processed_at = NOW(),
+                amount = EXCLUDED.amount
+                """, records, page_size=500)
+
+            self.conn.commit()
+
+        except Exception as e:
+
+            self.conn.rollback()
+
+            log.error(
+                f"❌ DB insert error: {e}"
+            )
+
+    def insert_batch_metric(
+        self,
+        batch_id,
+        batch_size,
+        fraud_count,
+        processing_ms
+    ):
+
+        try:
+
+            fraud_rate = (
+                fraud_count / batch_size
+                if batch_size > 0
+                else 0
+            )
+
+            self.cursor.execute(
+                """
+                INSERT INTO batch_metrics (
+                    batch_id,
+                    batch_size,
+                    fraud_count,
+                    fraud_rate,
+                    processing_ms
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    batch_id,
+                    batch_size,
+                    fraud_count,
+                    fraud_rate,
+                    processing_ms
+                )
+            )
+
+            self.conn.commit()
+
+        except Exception as e:
+
+            self.conn.rollback()
+
+            log.error(
+                f"❌ Batch metric insert error: {e}"
+            )
+
+
+# ═══════════════════════════════════════════════════════════════
+# ALERT PRODUCER
+# ═══════════════════════════════════════════════════════════════
+
+class AlertProducer:
+
+    def __init__(self):
+        self.producer = None
+
+    def connect(self, retries=10, wait=5):
+
+        for attempt in range(
+            1,
+            retries + 1
+        ):
+
+            try:
+
+                self.producer = KafkaProducer(
+                    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                    value_serializer=lambda v:
+                        json.dumps(v).encode('utf-8')
+                )
+
+                log.info(
+                    "✅ Alert producer connected to Kafka"
+                )
+
+                return self
+
+            except Exception as e:
+
+                log.warning(
+                    f"Alert producer not ready: {e}. "
+                    f"Waiting {wait}s..."
+                )
+
+                time.sleep(wait)
+
+        raise RuntimeError(
+            "Could not connect alert producer to Kafka"
+        )
+
+    def send_alert(
+        self,
+        transaction: dict
+    ):
+
+        try:
+
+            alert = {
+                'alert_id':
+                    f"ALERT-{time.time_ns()}",
+
+                'transaction_id':
+                    transaction['transaction_id'],
+
+                'timestamp':
+                    time.time(),
+
+                'fraud_probability':
+                    transaction['fraud_probability'],
+
+                'amount':
+                    transaction['amount'],
+
+                'merchant_id':
+                    transaction['merchant_id'],
+
+                'country':
+                    transaction['country'],
+
+                'card_last_four':
+                    transaction['card_last_four'],
+
+                'severity':
+                    self._get_severity(
+                        transaction[
+                            'fraud_probability'
+                        ]
+                    )
+            }
+
+            self.producer.send(
+                KAFKA_TOPIC_ALERTS,
+                value=alert
+            )
+
+        except Exception as e:
+
+            log.error(
+                f"❌ Alert send error: {e}"
+            )
+
+    @staticmethod
+    def _get_severity(p: float) -> str:
+
+        if p >= 0.9:
+            return 'CRITICAL'
+
+        elif p >= 0.7:
+            return 'HIGH'
+
+        elif p >= 0.5:
+            return 'MEDIUM'
+
+        else:
+            return 'LOW'
+
+
+# ═══════════════════════════════════════════════════════════════
+# KAFKA MESSAGE SCHEMA
+# ═══════════════════════════════════════════════════════════════
+
+def get_transaction_schema() -> StructType:
+
+    v_fields = [
+        StructField(
+            f'V{i}',
+            DoubleType(),
+            True
+        )
+        for i in range(1, 29)
+    ]
+
+    return StructType([
+        StructField(
+            'transaction_id',
+            StringType(),
+            False
+        ),
+        StructField(
+            'timestamp',
+            DoubleType(),
+            True
+        ),
+        StructField(
+            'timestamp_iso',
+            StringType(),
+            True
+        ),
+        StructField(
+            'Time',
+            DoubleType(),
+            True
+        ),
+        StructField(
+            'Amount',
+            DoubleType(),
+            True
+        ),
+        *v_fields,
+        StructField(
+            'is_fraud_ground_truth',
+            IntegerType(),
+            True
+        ),
+        StructField(
+            'merchant_id',
+            StringType(),
+            True
+        ),
+        StructField(
+            'card_last_four',
+            StringType(),
+            True
+        ),
+        StructField(
+            'country',
+            StringType(),
+            True
+        )
+    ])
+
+
+# ═══════════════════════════════════════════════════════════════
+# SPARK SESSION
+# ═══════════════════════════════════════════════════════════════
+
+def create_spark_session() -> SparkSession:
+
+    jars = ','.join([
+        '/app/spark-sql-kafka.jar',
+        '/app/kafka-clients.jar',
+        '/app/spark-token-provider-kafka.jar',
+        '/app/commons-pool2.jar'
+    ])
+
+    spark = (
+        SparkSession.builder
+        .appName('FraudDetectionStreaming')
+        .config('spark.jars', jars)
+        .config(
+            'spark.streaming.stopGracefullyOnShutdown',
+            'true'
+        )
+        .config(
+            'spark.sql.streaming.checkpointLocation',
+            '/tmp/spark-checkpoints'
+        )
+        .config(
+            'spark.sql.shuffle.partitions',
+            '4'
+        )
+        .config(
+            'spark.default.parallelism',
+            '4'
+        )
+        .config(
+            'spark.driver.memory',
+            '2g'
+        )
+        .config(
+            'spark.executor.memory',
+            '2g'
+        )
+        .config(
+            'spark.ui.enabled',
+            'true'
+        )
+        .config(
+            'spark.ui.port',
+            '4040'
+        )
+        .getOrCreate()
+    )
+
+    spark.sparkContext.setLogLevel(
+        'WARN'
+    )
+
+    log.info(
+        "✅ Spark session created"
+    )
+
+    log.info(
+        f"   Spark version : {spark.version}"
+    )
+
+    log.info(
+        "   Spark UI      : http://localhost:4040"
+    )
+
+    return spark
+
+
+# ═══════════════════════════════════════════════════════════════
+# FEATURE SCORING
+# ═══════════════════════════════════════════════════════════════
+
+def score_features(
+    features: pd.DataFrame,
+    model,
+    scaler,
+    feature_order=None,
+    scaled_cols=None
+) -> np.ndarray:
+
+    feature_order = (
+        feature_order
+        or ALL_FEATURES
+    )
+
+    scaled_cols = (
+        scaled_cols
+        or SCALED_FEATURES
+    )
+
+    features = features.copy()
+
+    features[scaled_cols] = (
+        scaler.transform(
+            features[scaled_cols]
+        )
+    )
+
+    return model.predict_proba(
+        features[feature_order]
+    )[:, 1]
+
+
+# ═══════════════════════════════════════════════════════════════
+# STREAMING SETUP
+# ═══════════════════════════════════════════════════════════════
+
+def run_streaming(
+    spark,
+    model_manager,
+    db_manager,
+    alert_producer
+):
+
+    schema = get_transaction_schema()
+
+    raw_stream = (
+        spark.readStream
+        .format('kafka')
+        .option(
+            'kafka.bootstrap.servers',
+            KAFKA_BOOTSTRAP_SERVERS
+        )
+        .option(
+            'subscribe',
+            KAFKA_TOPIC_INPUT
+        )
+        .option(
+            'startingOffsets',
+            'latest'
+        )
+        .option(
+            'maxOffsetsPerTrigger',
+            10000
+        )
+        .option(
+            'failOnDataLoss',
+            'false'
+        )
+        .load()
+    )
+
+    parsed_stream = (
+        raw_stream
+        .select(
+            F.from_json(
+                F.col('value').cast('string'),
+                schema
+            ).alias('data'),
+            F.col('timestamp').alias(
+                'kafka_timestamp'
+            ),
+            F.col('partition'),
+            F.col('offset')
+        )
+        .select(
+            'data.*',
+            'kafka_timestamp',
+            'partition',
+            'offset'
+        )
+        .filter(
+            F.col(
+                'transaction_id'
+            ).isNotNull()
+        )
+    )
+
+    log.info(
+        "✅ Stream pipeline defined"
+    )
+
+    log.info(
+        f"   Batch interval  : "
+        f"{BATCH_INTERVAL} seconds"
+    )
+
+    log.info(
+        f"   Fraud threshold : "
+        f"{FRAUD_THRESHOLD}"
+    )
+
+    query = (
+        parsed_stream
+        .writeStream
+        .foreachBatch(
+            lambda df, batch_id:
+                process_batch(
+                    df,
+                    batch_id,
+                    model_manager,
+                    db_manager,
+                    alert_producer
+                )
+        )
+        .trigger(
+            processingTime=
+            f'{BATCH_INTERVAL} seconds'
+        )
+        .option(
+            'checkpointLocation',
+            '/tmp/spark-checkpoints/'
+            'fraud-streaming'
+        )
+        .start()
+    )
+
+    return query
+
+
+# ═══════════════════════════════════════════════════════════════
+# BATCH PROCESSOR
+# ═══════════════════════════════════════════════════════════════
+
+def process_batch(
+    batch_df,
+    batch_id: int,
+    model_manager,
+    db_manager: DatabaseManager,
+    alert_producer: AlertProducer
+):
+
+    batch_start = time.time()
+
+    if batch_df.isEmpty():
+
+        log.debug(
+            f"Batch {batch_id}: "
+            f"empty, skipping"
+        )
+
+        return
+
+    pdf = batch_df.toPandas()
+
+    pdf['fraud_probability'] = score_features(
+        pdf,
+        model_manager._model,
+        model_manager._scaler,
+        model_manager.features,
+        model_manager.scaled
+    )
+
+    pdf['is_fraud_predicted'] = (
+        pdf['fraud_probability'] >= FRAUD_THRESHOLD
+    )
+
+    batch_size = len(pdf)
+
+    fraud_count = int(
+        pdf[
+            'is_fraud_predicted'
+        ].sum()
+    )
+
+    fraud_rate = (
+        fraud_count / batch_size
+        if batch_size > 0
+        else 0
+    )
+
+    log.info(
+        f"\n{'=' * 50}\n"
+        f"📦 Batch {batch_id} | "
+        f"{batch_size} transactions | "
+        f"{fraud_count} fraud "
+        f"({fraud_rate * 100:.2f}%)"
+    )
+
+    # ── FRAUD ALERTS → KAFKA ──────────────────────────────────
+
+    fraud_rows = pdf[
+        pdf['is_fraud_predicted'] == True
+    ]
+
+    for _, row in fraud_rows.iterrows():
+
+        alert_producer.send_alert(
+            {
+                'transaction_id':
+                    row['transaction_id'],
+
+                'fraud_probability':
+                    float(
+                        row['fraud_probability']
+                    ),
+
+                'amount':
+                    float(row['Amount']),
+
+                'merchant_id':
+                    row['merchant_id'],
+
+                'country':
+                    row['country'],
+
+                'card_last_four':
+                    row['card_last_four']
+            }
+        )
+
+    if fraud_count > 0:
+
+        log.info(
+            f"   🚨 Sent "
+            f"{fraud_count} alerts to Kafka"
+        )
+
+    # ── HIGH CONFIDENCE LOGGING ───────────────────────────────
+
+    high_display = pdf[
+        pdf['fraud_probability'] >= 0.9
+    ]
+
+    if len(high_display) > 0:
+
+        log.info(
+            "   ⚠️ HIGH CONFIDENCE fraud:"
+        )
+
+        for _, row in (
+            high_display.iterrows()
+        ):
+
+            log.info(
+                f"      "
+                f"{row['transaction_id']} | "
+                f"${row['Amount']:.2f} | "
+                f"Score: "
+                f"{row['fraud_probability']:.4f} | "
+                f"{row['country']}"
+            )
+
+    # ── ALL TRANSACTIONS → POSTGRESQL ─────────────────────────
+
+    batch_elapsed_ms = (
+        time.time() - batch_start
+    ) * 1000
+
+    records = [
+        {
+            'transaction_id':
+                row['transaction_id'],
+
+            'amount':
+                float(row['Amount']),
+
+            'fraud_probability':
+                float(
+                    row['fraud_probability']
+                ),
+
+            'is_fraud_predicted':
+                bool(
+                    row['is_fraud_predicted']
+                ),
+
+            'is_fraud_ground_truth':
+                int(
+                    row['is_fraud_ground_truth']
+                ),
+
+            'merchant_id':
+                row['merchant_id'],
+
+            'card_last_four':
+                row['card_last_four'],
+
+            'country':
+                row['country'],
+
+            'processing_time_ms':
+                batch_elapsed_ms
+        }
+
+        for _, row in pdf.iterrows()
+    ]
+
+    db_manager.insert_transactions(
+        records
+    )
+
+    # ── BATCH METRICS → POSTGRESQL ────────────────────────────
+
+    db_manager.insert_batch_metric(
+        batch_id,
+        batch_size,
+        fraud_count,
+        batch_elapsed_ms
+    )
+
+    log.info(
+        f"   Total batch time : "
+        f"{batch_elapsed_ms:.1f}ms\n"
+        f"{'=' * 50}"
+    )
+
+
+# ═══════════════════════════════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════════════════════════════
+
+def main():
+
+    log.info("=" * 60)
+    log.info(
+        "FRAUD DETECTION STREAMING JOB STARTING"
+    )
+    log.info("=" * 60)
+
+    # ── LOAD MODEL ────────────────────────────────────────────
+
+    model_manager = (
+        ModelManager(
+            MODEL_PATH,
+            SCALER_PATH
+        ).load()
+    )
+
+    # ── CONNECT TO POSTGRES ──────────────────────────────────
+
+    db_manager = (
+        DatabaseManager()
+        .connect()
+    )
+
+    db_manager.create_tables()
+
+    # ── CONNECT ALERT PRODUCER ───────────────────────────────
+
+    alert_producer = (
+        AlertProducer()
+        .connect()
+    )
+
+    # ── CREATE SPARK SESSION ─────────────────────────────────
+
+    spark = create_spark_session()
+
+    # ── START STREAMING ──────────────────────────────────────
+
+    query = run_streaming(
+        spark,
+        model_manager,
+        db_manager,
+        alert_producer
+    )
+
+    log.info(
+        "🚀 Streaming query started"
+    )
+
+    log.info(
+        f"   Query ID : {query.id}"
+    )
+
+    try:
+
+        query.awaitTermination()
+
+    except KeyboardInterrupt:
+
+        log.info(
+            "⛔ Stopping streaming job..."
+        )
+
+        query.stop()
+        spark.stop()
+
+        log.info(
+            "✅ Stopped cleanly"
+        )
+
+
+# ── ENTRY POINT ───────────────────────────────────────────────
+
+if __name__ == '__main__':
+    main()
