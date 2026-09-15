@@ -4,12 +4,19 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix, precision_recall_fscore_support
 from xgboost import XGBClassifier
-import joblib, json, os
+import joblib, json, os, hashlib
 import sklearn, xgboost
 from datetime import datetime, timezone
 
 DATA_PATH = os.getenv('DATA_PATH', 'data/creditcard.csv')
 OUTPUT_DIR = os.getenv('MODEL_OUTPUT_DIR', 'model')
+
+def file_md5(path, n=12):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(8192), b''):
+            h.update(chunk)
+    return h.hexdigest()[:n]
 
 print("="*60)
 print("FRAUD DETECTION MODEL TRAINING")
@@ -85,3 +92,36 @@ _model = joblib.load(os.path.join(OUTPUT_DIR, 'fraud_model.pkl'))
 assert list(_scaler.feature_names_in_) == metadata['scaled_features']
 assert list(_model.get_booster().feature_names) == metadata['features']
 print("   Contract OK ✅")
+
+# ── MLFLOW (optional) ──
+MLFLOW_URI = os.getenv('MLFLOW_TRACKING_URI')
+MODEL_NAME = os.getenv('MLFLOW_MODEL_NAME','fraud-xgb')
+MODEL_ALIAS = os.getenv('MLFLOW_MODEL_ALIAS','production')
+if MLFLOW_URI:
+    import mlflow
+    from mlflow import MlflowClient
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment('fraud-detection')
+    with mlflow.start_run() as run:
+        mlflow.log_params({'n_estimators':100,'max_depth':6,'learning_rate':0.1,'scale_pos_weight':round(float(scale_pos_weight),2),'threshold':0.5})
+        mlflow.log_metrics(metadata['metrics'])
+        mlflow.set_tags({'features_hash': hashlib.md5(",".join(feature_cols).encode()).hexdigest()[:12], 'n_features': len(feature_cols), 'data_hash': file_md5(DATA_PATH) if os.path.exists(DATA_PATH) else 'no-data'})
+        mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'scaler.pkl'))
+        mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'metadata.json'))
+        mlflow.sklearn.log_model(model, artifact_path='model', registered_model_name=MODEL_NAME)
+        run_id = run.info.run_id
+    client = MlflowClient()
+    new_version = max(int(v.version) for v in client.search_model_versions(f"name='{MODEL_NAME}'") if v.run_id==run_id)
+    new_auc = metadata['metrics']['auc_roc']
+    try:
+        current = client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
+        current_auc = client.get_run(current.run_id).data.metrics.get('auc_roc',0.0)
+    except Exception:
+        current, current_auc = None, None
+    if current is None or new_auc >= current_auc:
+        client.set_registered_model_alias(MODEL_NAME, MODEL_ALIAS, str(new_version))
+        print(f"\n🚀 {MODEL_NAME} v{new_version} -> @{MODEL_ALIAS}")
+    else:
+        print(f"\n⏸️  v{new_version} NOT promoted: {new_auc} < {current_auc}")
+else:
+    print("\nℹ️  MLFLOW_TRACKING_URI not set — skipped tracking/registry")
