@@ -15,6 +15,12 @@ from pyspark.sql.types import (
 )
 
 from kafka import KafkaProducer
+from prometheus_client import (
+    start_http_server,
+    Counter,
+    Histogram,
+    Gauge
+)
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import execute_batch
@@ -54,6 +60,9 @@ FRAUD_THRESHOLD = float(os.getenv(
 ))
 BATCH_INTERVAL = int(os.getenv(
     'SPARK_BATCH_INTERVAL', '5'
+))
+PROMETHEUS_PORT = int(os.getenv(
+    'PROMETHEUS_PORT', '8001'
 ))
 
 POSTGRES_HOST = os.getenv(
@@ -128,6 +137,71 @@ def load_feature_contract(path: str):
 
 ALL_FEATURES, SCALED_FEATURES = load_feature_contract(
     METADATA_PATH
+)
+
+
+# ── PROMETHEUS METRICS ────────────────────────────────────────
+
+transactions_processed = Counter(
+    'spark_transactions_processed_total',
+    'Total transactions processed by Spark'
+)
+
+fraud_detected = Counter(
+    'spark_fraud_detected_total',
+    'Total fraud transactions detected'
+)
+
+batch_processing_time = Histogram(
+    'spark_batch_processing_time_seconds',
+    'Total time to process one micro-batch',
+    buckets=[
+        .5, 1, 1.5, 2, 2.5, 3,
+        3.5, 4, 4.5, 5, 7.5, 10
+    ]
+)
+
+batch_size_metric = Histogram(
+    'spark_batch_size_transactions',
+    'Number of transactions per micro-batch',
+    buckets=[
+        1, 5, 10, 50, 100,
+        500, 1000, 5000
+    ]
+)
+
+fraud_score_distribution = Histogram(
+    'spark_fraud_score_distribution',
+    'Distribution of fraud probability scores',
+    buckets=[
+        .0, .1, .2, .3, .4,
+        .5, .6, .7, .8, .9, 1.0
+    ]
+)
+
+current_fraud_rate = Gauge(
+    'spark_current_fraud_rate',
+    'Fraud rate in the last batch'
+)
+
+db_write_errors = Counter(
+    'spark_db_write_errors_total',
+    'Total database write errors'
+)
+
+kafka_alert_errors = Counter(
+    'spark_kafka_alert_errors_total',
+    'Total Kafka alert send errors'
+)
+
+inference_duration = Histogram(
+    'spark_inference_duration_seconds',
+    'Time to materialize + score a batch',
+    buckets=[
+        .25, .5, .75, 1,
+        1.25, 1.5, 2,
+        2.5, 3, 4, 5, 10
+    ]
 )
 
 
@@ -313,6 +387,8 @@ class DatabaseManager:
 
             self.conn.rollback()
 
+            db_write_errors.inc()
+
             log.error(
                 f"❌ DB insert error: {e}"
             )
@@ -453,6 +529,8 @@ class AlertProducer:
             )
 
         except Exception as e:
+
+            kafka_alert_errors.inc()
 
             log.error(
                 f"❌ Alert send error: {e}"
@@ -775,6 +853,8 @@ def process_batch(
 
         return
 
+    inference_start = time.time()
+
     pdf = batch_df.toPandas()
 
     pdf['fraud_probability'] = score_features(
@@ -787,6 +867,10 @@ def process_batch(
 
     pdf['is_fraud_predicted'] = (
         pdf['fraud_probability'] >= FRAUD_THRESHOLD
+    )
+
+    inference_duration.observe(
+        time.time() - inference_start
     )
 
     batch_size = len(pdf)
@@ -810,6 +894,32 @@ def process_batch(
         f"{fraud_count} fraud "
         f"({fraud_rate * 100:.2f}%)"
     )
+
+    # ── PROMETHEUS ────────────────────────────────────────────
+
+    transactions_processed.inc(
+        batch_size
+    )
+
+    fraud_detected.inc(
+        fraud_count
+    )
+
+    batch_size_metric.observe(
+        batch_size
+    )
+
+    current_fraud_rate.set(
+        fraud_rate
+    )
+
+    for score in pdf[
+        'fraud_probability'
+    ]:
+
+        fraud_score_distribution.observe(
+            float(score)
+        )
 
     # ── FRAUD ALERTS → KAFKA ──────────────────────────────────
 
@@ -926,6 +1036,10 @@ def process_batch(
 
     # ── BATCH METRICS → POSTGRESQL ────────────────────────────
 
+    batch_processing_time.observe(
+        batch_elapsed_ms / 1000
+    )
+
     db_manager.insert_batch_metric(
         batch_id,
         batch_size,
@@ -980,6 +1094,17 @@ def main():
     # ── CREATE SPARK SESSION ─────────────────────────────────
 
     spark = create_spark_session()
+
+    # ── PROMETHEUS ────────────────────────────────────────────
+
+    start_http_server(
+        PROMETHEUS_PORT
+    )
+
+    log.info(
+        f"📊 Prometheus metrics on "
+        f"port {PROMETHEUS_PORT}"
+    )
 
     # ── START STREAMING ──────────────────────────────────────
 
