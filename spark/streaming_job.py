@@ -256,6 +256,12 @@ class ModelManager:
 
         self._load_from_disk()
 
+        self._validate_contract()
+
+        self._model.set_params(
+            n_jobs=1
+        )
+
         log.info(
             f"✅ Model ready — "
             f"source={self.source} "
@@ -265,6 +271,52 @@ class ModelManager:
         )
 
         return self
+
+    def _validate_contract(self):
+
+        errors = []
+
+        fitted = list(
+            getattr(
+                self._scaler,
+                'feature_names_in_',
+                []
+            )
+        )
+
+        if fitted != self.scaled:
+            errors.append(
+                f"Scaler fitted on {fitted}, "
+                f"contract scales {self.scaled}"
+            )
+
+        booster = list(
+            self._model.get_booster().feature_names
+            or []
+        )
+
+        if booster != self.features:
+
+            errors.append(
+                f"Feature order mismatch "
+                f"model:{booster} "
+                f"contract:{self.features}"
+            )
+
+        if len(self.features) != 30:
+
+            errors.append(
+                f"Contract has "
+                f"{len(self.features)} features, "
+                f"expected 30"
+            )
+
+        if errors:
+
+            raise RuntimeError(
+                "❌ Model contract validation failed:\n  - "
+                + "\n  - ".join(errors)
+            )
 
 
 # ═══════════════════════════════════════════════════════════════
