@@ -13,6 +13,7 @@ from pyspark.sql.types import (
     StringType, DoubleType,
     IntegerType
 )
+from pyspark.sql.functions import pandas_udf, col
 
 from kafka import KafkaProducer
 from prometheus_client import (
@@ -255,6 +256,12 @@ class ModelManager:
 
         self._load_from_disk()
 
+        self._validate_contract()
+
+        self._model.set_params(
+            n_jobs=1
+        )
+
         log.info(
             f"✅ Model ready — "
             f"source={self.source} "
@@ -264,6 +271,52 @@ class ModelManager:
         )
 
         return self
+
+    def _validate_contract(self):
+
+        errors = []
+
+        fitted = list(
+            getattr(
+                self._scaler,
+                'feature_names_in_',
+                []
+            )
+        )
+
+        if fitted != self.scaled:
+            errors.append(
+                f"Scaler fitted on {fitted}, "
+                f"contract scales {self.scaled}"
+            )
+
+        booster = list(
+            self._model.get_booster().feature_names
+            or []
+        )
+
+        if booster != self.features:
+
+            errors.append(
+                f"Feature order mismatch "
+                f"model:{booster} "
+                f"contract:{self.features}"
+            )
+
+        if len(self.features) != 30:
+
+            errors.append(
+                f"Contract has "
+                f"{len(self.features)} features, "
+                f"expected 30"
+            )
+
+        if errors:
+
+            raise RuntimeError(
+                "❌ Model contract validation failed:\n  - "
+                + "\n  - ".join(errors)
+            )
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -724,17 +777,119 @@ def score_features(
 
 
 # ═══════════════════════════════════════════════════════════════
+# PANDAS UDF FACTORY
+# ═══════════════════════════════════════════════════════════════
+
+def make_fraud_udf(model_broadcast):
+
+    @pandas_udf(DoubleType())
+    def predict_fraud_proba(
+        time: pd.Series,
+        amount: pd.Series,
+        v1: pd.Series,
+        v2: pd.Series,
+        v3: pd.Series,
+        v4: pd.Series,
+        v5: pd.Series,
+        v6: pd.Series,
+        v7: pd.Series,
+        v8: pd.Series,
+        v9: pd.Series,
+        v10: pd.Series,
+        v11: pd.Series,
+        v12: pd.Series,
+        v13: pd.Series,
+        v14: pd.Series,
+        v15: pd.Series,
+        v16: pd.Series,
+        v17: pd.Series,
+        v18: pd.Series,
+        v19: pd.Series,
+        v20: pd.Series,
+        v21: pd.Series,
+        v22: pd.Series,
+        v23: pd.Series,
+        v24: pd.Series,
+        v25: pd.Series,
+        v26: pd.Series,
+        v27: pd.Series,
+        v28: pd.Series
+    ) -> pd.Series:
+
+        model = (
+            model_broadcast
+            .value['model']
+        )
+
+        scaler = (
+            model_broadcast
+            .value['scaler']
+        )
+
+        features = pd.DataFrame({
+            'Time': time,
+            'Amount': amount,
+            'V1': v1,
+            'V2': v2,
+            'V3': v3,
+            'V4': v4,
+            'V5': v5,
+            'V6': v6,
+            'V7': v7,
+            'V8': v8,
+            'V9': v9,
+            'V10': v10,
+            'V11': v11,
+            'V12': v12,
+            'V13': v13,
+            'V14': v14,
+            'V15': v15,
+            'V16': v16,
+            'V17': v17,
+            'V18': v18,
+            'V19': v19,
+            'V20': v20,
+            'V21': v21,
+            'V22': v22,
+            'V23': v23,
+            'V24': v24,
+            'V25': v25,
+            'V26': v26,
+            'V27': v27,
+            'V28': v28
+        })
+
+        return pd.Series(
+            score_features(
+                features,
+                model,
+                scaler,
+                model_broadcast
+                    .value['features'],
+                model_broadcast
+                    .value['scaled']
+            )
+        )
+
+    return predict_fraud_proba
+
+
+# ═══════════════════════════════════════════════════════════════
 # STREAMING SETUP
 # ═══════════════════════════════════════════════════════════════
 
-def run_streaming(
+def run_streaming_with_udf(
     spark,
-    model_manager,
+    model_broadcast,
     db_manager,
     alert_producer
 ):
 
     schema = get_transaction_schema()
+
+    fraud_udf = make_fraud_udf(
+        model_broadcast
+    )
 
     raw_stream = (
         spark.readStream
@@ -788,8 +943,53 @@ def run_streaming(
         )
     )
 
+    scored_stream = (
+        parsed_stream
+        .withColumn(
+            'fraud_probability',
+            fraud_udf(
+                col('Time'),
+                col('Amount'),
+                col('V1'),
+                col('V2'),
+                col('V3'),
+                col('V4'),
+                col('V5'),
+                col('V6'),
+                col('V7'),
+                col('V8'),
+                col('V9'),
+                col('V10'),
+                col('V11'),
+                col('V12'),
+                col('V13'),
+                col('V14'),
+                col('V15'),
+                col('V16'),
+                col('V17'),
+                col('V18'),
+                col('V19'),
+                col('V20'),
+                col('V21'),
+                col('V22'),
+                col('V23'),
+                col('V24'),
+                col('V25'),
+                col('V26'),
+                col('V27'),
+                col('V28')
+            )
+        )
+        .withColumn(
+            'is_fraud_predicted',
+            F.col(
+                'fraud_probability'
+            ) >= FRAUD_THRESHOLD
+        )
+    )
+
     log.info(
-        "✅ Stream pipeline defined"
+        "✅ Stream + UDF pipeline defined"
     )
 
     log.info(
@@ -803,14 +1003,13 @@ def run_streaming(
     )
 
     query = (
-        parsed_stream
+        scored_stream
         .writeStream
         .foreachBatch(
             lambda df, batch_id:
-                process_batch(
+                process_batch_udf(
                     df,
                     batch_id,
-                    model_manager,
                     db_manager,
                     alert_producer
                 )
@@ -834,10 +1033,9 @@ def run_streaming(
 # BATCH PROCESSOR
 # ═══════════════════════════════════════════════════════════════
 
-def process_batch(
+def process_batch_udf(
     batch_df,
     batch_id: int,
-    model_manager,
     db_manager: DatabaseManager,
     alert_producer: AlertProducer
 ):
@@ -856,18 +1054,6 @@ def process_batch(
     inference_start = time.time()
 
     pdf = batch_df.toPandas()
-
-    pdf['fraud_probability'] = score_features(
-        pdf,
-        model_manager._model,
-        model_manager._scaler,
-        model_manager.features,
-        model_manager.scaled
-    )
-
-    pdf['is_fraud_predicted'] = (
-        pdf['fraud_probability'] >= FRAUD_THRESHOLD
-    )
 
     inference_duration.observe(
         time.time() - inference_start
@@ -1095,6 +1281,30 @@ def main():
 
     spark = create_spark_session()
 
+    # ── BROADCAST MODEL + CONTRACT ───────────────────────────
+
+    model_broadcast = (
+        spark.sparkContext.broadcast(
+            {
+                'model':
+                    model_manager._model,
+
+                'scaler':
+                    model_manager._scaler,
+
+                'features':
+                    model_manager.features,
+
+                'scaled':
+                    model_manager.scaled
+            }
+        )
+    )
+
+    log.info(
+        "📡 Model broadcast to all workers"
+    )
+
     # ── PROMETHEUS ────────────────────────────────────────────
 
     start_http_server(
@@ -1108,9 +1318,9 @@ def main():
 
     # ── START STREAMING ──────────────────────────────────────
 
-    query = run_streaming(
+    query = run_streaming_with_udf(
         spark,
-        model_manager,
+        model_broadcast,
         db_manager,
         alert_producer
     )
