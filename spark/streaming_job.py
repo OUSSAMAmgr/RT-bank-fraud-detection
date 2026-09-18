@@ -83,6 +83,16 @@ POSTGRES_PASSWORD = os.getenv(
 )
 
 
+# ── MLFLOW CONFIG ─────────────────────────────────────────────
+MLFLOW_TRACKING_URI = os.getenv('MLFLOW_TRACKING_URI')
+MLFLOW_MODEL_NAME = os.getenv(
+    'MLFLOW_MODEL_NAME', 'fraud-xgb'
+)
+MLFLOW_MODEL_ALIAS = os.getenv(
+    'MLFLOW_MODEL_ALIAS', 'production'
+)
+
+
 # ── FEATURE CONTRACT ──────────────────────────────────────────
 # Single source of truth = metadata.json written by model/train.py.
 # Hardcoded list is only a fallback for local runs without artifacts.
@@ -205,6 +215,12 @@ inference_duration = Histogram(
     ]
 )
 
+model_info = Gauge(
+    'spark_model_info',
+    'Currently loaded model',
+    ['source', 'name', 'version']
+)
+
 
 # ═══════════════════════════════════════════════════════════════
 # MODEL MANAGER
@@ -228,6 +244,58 @@ class ModelManager:
         self.scaled = None
         self.source = None
         self.version = None
+
+    def _load_from_mlflow(self):
+
+        import mlflow
+        from mlflow import MlflowClient
+
+        mlflow.set_tracking_uri(
+            MLFLOW_TRACKING_URI
+        )
+
+        client = MlflowClient()
+
+        mv = client.get_model_version_by_alias(
+            MLFLOW_MODEL_NAME,
+            MLFLOW_MODEL_ALIAS
+        )
+
+        log.info(
+            f"🤖 MLflow: {MLFLOW_MODEL_NAME} "
+            f"v{mv.version} "
+            f"(@{MLFLOW_MODEL_ALIAS})"
+        )
+
+        self._model = mlflow.sklearn.load_model(
+            f"models:/{MLFLOW_MODEL_NAME}@"
+            f"{MLFLOW_MODEL_ALIAS}"
+        )
+
+        local = mlflow.artifacts.download_artifacts(
+            run_id=mv.run_id,
+            dst_path='/tmp/mlflow-artifacts'
+        )
+
+        self._scaler = joblib.load(
+            os.path.join(local, 'scaler.pkl')
+        )
+
+        with open(
+            os.path.join(local, 'metadata.json')
+        ) as f:
+            meta = json.load(f)
+
+        self.features = list(
+            meta['features']
+        )
+
+        self.scaled = list(
+            meta['scaled_features']
+        )
+
+        self.source = 'mlflow'
+        self.version = str(mv.version)
 
     def _load_from_disk(self):
 
@@ -254,13 +322,34 @@ class ModelManager:
 
     def load(self):
 
-        self._load_from_disk()
+        if MLFLOW_TRACKING_URI:
+
+            try:
+                self._load_from_mlflow()
+
+            except Exception as e:
+
+                log.warning(
+                    f"⚠️ MLflow load failed ({e}); "
+                    f"fallback to local"
+                )
+
+                self._load_from_disk()
+
+        else:
+            self._load_from_disk()
 
         self._validate_contract()
 
         self._model.set_params(
             n_jobs=1
         )
+
+        model_info.labels(
+            self.source,
+            MLFLOW_MODEL_NAME,
+            self.version
+        ).set(1)
 
         log.info(
             f"✅ Model ready — "
