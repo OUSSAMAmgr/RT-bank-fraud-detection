@@ -145,6 +145,8 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      mlflow:
+        condition: service_healthy
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC_TRANSACTIONS: raw_transactions
@@ -159,6 +161,9 @@ services:
       POSTGRES_DB: fraud_detection
       POSTGRES_USER: fraud_user
       POSTGRES_PASSWORD: fraud_pass
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_MODEL_NAME: fraud-xgb
+      MLFLOW_MODEL_ALIAS: production
     volumes:
       - ./model:/model:ro
       - spark-checkpoints:/tmp/spark-checkpoints
@@ -173,6 +178,87 @@ services:
       start_period: 60s
     restart: unless-stopped
 
+    # Add to docker-compose.yml (under services section)
+
+  # ── PROMETHEUS ──────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.47.1
+    container_name: prometheus
+    networks:
+      - fraud-network
+    depends_on:
+      producer:
+        condition: service_healthy
+      spark:
+        condition: service_healthy
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"     # Prometheus UI
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/ready | grep -qi ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    restart: unless-stopped
+
+  # ── GRAFANA ─────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana-enterprise:10.2.0
+    container_name: grafana
+    networks:
+      - fraud-network
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: false
+      GF_AUTH_ANONYMOUS_ENABLED: true
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      #GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/fraud_dashboard.json"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards
+      # - ./monitoring/grafana/provisioning/dashboards/fraud_dashboard.json:/var/lib/grafana/dashboards/fraud_dashboard.json
+    ports:
+      - "3000:3000"     # Grafana UI
+    restart: unless-stopped
+
+    # ── MLFLOW ──────────────────────────────────────────────────
+  mlflow:
+    build: ./mlflow
+    container_name: mlflow
+    networks:
+      - fraud-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      mlflow server
+      --backend-store-uri postgresql://fraud_user:fraud_pass@postgres:5432/mlflow
+      --artifacts-destination /mlartifacts
+      --serve-artifacts
+      --host 0.0.0.0 --port 5000
+    volumes:
+      - mlflow-artifacts:/mlartifacts
+    ports:
+      - "5000:5000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:5000/health').read()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
 # Add to volumes section (at the bottom of file)
 volumes:
   zookeeper-data:
@@ -180,3 +266,6 @@ volumes:
   kafka-data:
   postgres-data:
   spark-checkpoints:
+  prometheus-data:
+  grafana-data:
+  mlflow-artifacts:
