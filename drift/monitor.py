@@ -1,11 +1,14 @@
 import os, json, time, logging, threading
 from collections import deque
 
+import numpy as np
 import pandas as pd
+import psycopg2
 from kafka import KafkaConsumer
 from prometheus_client import start_http_server, Gauge
 
-from drift_math import make_bins, bin_proportions, psi, ks_statistic
+from drift_math import (make_bins, bin_proportions, psi,
+                        ks_statistic, SCORE_EDGES)
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s | %(levelname)s | %(message)s")
@@ -22,12 +25,19 @@ INTERVAL      = int(os.getenv("DRIFT_CHECK_INTERVAL", "30"))
 METRICS_PORT  = int(os.getenv("METRICS_PORT", "8002"))
 PSI_ALERT     = 0.25
 
+PG = dict(host=os.getenv("POSTGRES_HOST", "postgres"),
+          port=os.getenv("POSTGRES_PORT", "5432"),
+          dbname=os.getenv("POSTGRES_DB", "fraud_detection"),
+          user=os.getenv("POSTGRES_USER", "fraud_user"),
+          password=os.getenv("POSTGRES_PASSWORD", "fraud_pass"),
+          connect_timeout=5)
 
 # ── METRICS ───────────────────────────────────────────────────
 g_psi      = Gauge("drift_psi", "PSI per feature vs training reference", ["feature"])
 g_ks       = Gauge("drift_ks_statistic", "KS statistic per feature", ["feature"])
 g_max_psi  = Gauge("drift_max_psi", "Max PSI across monitored features")
 g_n_drift  = Gauge("drift_features_drifted", f"Features with PSI > {PSI_ALERT}")
+g_score    = Gauge("drift_score_psi", "PSI of fraud_probability distribution")
 g_window   = Gauge("drift_window_size", "Transactions currently in the window")
 g_last_run = Gauge("drift_last_run_timestamp_seconds", "Last successful check")
 
@@ -36,12 +46,31 @@ with open(METADATA) as f:
     FEATURES = [c for c in json.load(f)["features"] if c != "Time"]
 
 ref_df = pd.read_parquet(REFERENCE)
-missing = [c for c in FEATURES if c not in ref_df.columns]
+missing = [c for c in FEATURES + ["fraud_probability"] if c not in ref_df.columns]
 if missing:
     raise RuntimeError(f"Reference sample missing columns: {missing}. Re-run train.py")
 
 REF_EDGES = {f: make_bins(ref_df[f]) for f in FEATURES}
+import os
+REF_MTIME = os.path.getmtime(REFERENCE)
+
+def reload_reference_if_changed():
+    global ref_df, REF_EDGES, REF_PROPS, REF_SCORE_PROPS, REF_MTIME
+    try:
+        mtime = os.path.getmtime(REFERENCE)
+        if mtime != REF_MTIME:
+            log.info(f"Reference file changed, reloading {REFERENCE}")
+            new_ref = pd.read_parquet(REFERENCE)
+            new_edges = {f: make_bins(new_ref[f]) for f in FEATURES}
+            new_props = {f: bin_proportions(new_ref[f], new_edges[f]) for f in FEATURES}
+            new_score_props = bin_proportions(new_ref["fraud_probability"], SCORE_EDGES) if "fraud_probability" in new_ref.columns else REF_SCORE_PROPS
+            ref_df, REF_EDGES, REF_PROPS, REF_SCORE_PROPS = new_ref, new_edges, new_props, new_score_props
+            REF_MTIME = mtime
+            log.info(f"Reference reloaded: {len(ref_df)} rows")
+    except Exception as e:
+        log.warning(f"Failed to reload reference: {e}")
 REF_PROPS = {f: bin_proportions(ref_df[f], REF_EDGES[f]) for f in FEATURES}
+REF_SCORE_PROPS = bin_proportions(ref_df["fraud_probability"], SCORE_EDGES)
 log.info(f"Reference loaded: {len(ref_df)} rows, {len(FEATURES)} features")
 
 # ── KAFKA WINDOW ──────────────────────────────────────────────
@@ -69,8 +98,20 @@ def consume():
             time.sleep(5)
 
 
+def fetch_recent_scores(n: int) -> np.ndarray:
+    conn = psycopg2.connect(**PG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT fraud_probability FROM transactions "
+                        "ORDER BY id DESC LIMIT %s", (n,))
+            return np.array([r[0] for r in cur.fetchall()], dtype=float)
+    finally:
+        conn.close()
+
+
 # ── CHECK ─────────────────────────────────────────────────────
 def run_check():
+    reload_reference_if_changed()
     with lock:
         rows = list(window)
     g_window.set(len(rows))
@@ -89,6 +130,13 @@ def run_check():
     top = max(psis, key=psis.get)
     g_max_psi.set(psis[top])
     g_n_drift.set(sum(v > PSI_ALERT for v in psis.values()))
+
+    try:
+        scores = fetch_recent_scores(len(rows))
+        if len(scores) >= MIN_SAMPLES:
+            g_score.set(psi(REF_SCORE_PROPS, bin_proportions(scores, SCORE_EDGES)))
+    except Exception as e:
+        log.warning(f"Score drift skipped: {e}")
 
     g_last_run.set(time.time())
     log.info(f"n={len(rows)} | max PSI={psis[top]:.4f} ({top}) | "
