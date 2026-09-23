@@ -4,6 +4,7 @@ import time
 import random
 import logging
 import pandas as pd
+from pathlib import Path
 from kafka import KafkaProducer
 from kafka.errors import NoBrokersAvailable
 from dotenv import load_dotenv
@@ -25,6 +26,7 @@ TRANSACTIONS_PER_SECOND = int(os.getenv('TRANSACTIONS_PER_SECOND', 100))
 DATASET_PATH = os.getenv('DATASET_PATH', '../data/creditcard.csv')
 PROMETHEUS_PORT = int(os.getenv('PROMETHEUS_PORT', 8000))
 SAMPLING_MODE = os.getenv('PRODUCER_SAMPLING_MODE', 'random').lower() # random | sequential
+DRIFT_CONFIG_PATH = os.getenv('DRIFT_CONFIG_PATH', '/tmp/drift.json')
 
 # ── PROMETHEUS ────────────────────────────────────────────────
 transactions_sent = Counter('producer_transactions_sent_total', 'Total sent to Kafka')
@@ -32,7 +34,54 @@ fraud_sent = Counter('producer_fraud_sent_total', 'Total fraud sent')
 send_duration = Histogram('producer_send_duration_seconds', 'Time to send one msg', buckets=[.001, .005, .01, .025, .05, .1, .25, .5])
 kafka_errors = Counter('producer_kafka_errors_total', 'Total Kafka send errors')
 current_rate = Gauge('producer_current_rate_tps', 'Current tps')
+drift_active = Gauge('producer_drift_injection_active', '1 if drift injection enabled')
+drift_shift_gauge = Gauge('producer_drift_shift', 'Current shift', ['feature'])
+drift_scale_gauge = Gauge('producer_drift_scale', 'Current scale', ['feature'])
+drift_fraud_mult = Gauge('producer_drift_fraud_multiplier', 'Current fraud rate multiplier')
 
+# ── DRIFT CONTROLLER ──────────────────────────────────────────
+class DriftController:
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.config = {"enabled": False, "shifts": {}, "scales": {}, "fraud_multiplier": 1.0}
+        self._last_mtime = 0
+        self.refresh(force=True)
+
+    def refresh(self, force=False):
+        if not self.path.exists():
+            if self.config["enabled"]:
+                log.info("🔵 Drift injection DISABLED (config file removed)")
+                self.config = {"enabled": False, "shifts": {}, "scales": {}, "fraud_multiplier": 1.0}
+                drift_active.set(0)
+                drift_fraud_mult.set(1.0)
+            return
+        try:
+            mtime = self.path.stat().st_mtime
+            if not force and mtime == self._last_mtime:
+                return
+            self._last_mtime = mtime
+            with open(self.path) as f:
+                data = json.load(f)
+            self.config["enabled"] = bool(data.get("enabled", True))
+            self.config["shifts"] = dict(data.get("shifts", {}))
+            self.config["scales"] = dict(data.get("scales", {}))
+            self.config["fraud_multiplier"] = float(data.get("fraud_multiplier", 1.0))
+            
+            drift_active.set(1 if self.config["enabled"] else 0)
+            drift_fraud_mult.set(self.config["fraud_multiplier"])
+            for feat, val in self.config["shifts"].items():
+                drift_shift_gauge.labels(feat).set(float(val))
+            for feat, val in self.config["scales"].items():
+                drift_scale_gauge.labels(feat).set(float(val))
+            
+            log.info(f"🔴 Drift config loaded: {self.config}")
+        except Exception as e:
+            log.error(f"Failed to load drift config {self.path}: {e}")
+
+    def is_enabled(self): return self.config["enabled"]
+    def get_shifts(self): return self.config["shifts"]
+    def get_scales(self): return self.config["scales"]
+    def get_fraud_multiplier(self): return self.config["fraud_multiplier"]
 
 def create_producer(retries=10, wait=5):
     for attempt in range(1, retries+1):
@@ -59,14 +108,37 @@ def load_dataset(path):
     log.info(f"   Total: {len(df):,} | Fraud: {df['Class'].sum():,} ({df['Class'].mean()*100:.3f}%)")
     return df
 
-def build_message(row, transaction_id):
+def build_message(row, transaction_id, drift_ctrl=None):
+    shifts = {}
+    scales = {}
+    if drift_ctrl is not None:
+        try:
+            if drift_ctrl.is_enabled():
+                shifts = drift_ctrl.get_shifts() or {}
+                scales = drift_ctrl.get_scales() or {}
+        except Exception:
+            shifts = {}
+            scales = {}
+
+    amount = float(row['Amount'])
+    if 'Amount' in scales: amount *= float(scales['Amount'])
+    if 'Amount' in shifts: amount += float(shifts['Amount'])
+
+    v_values = {}
+    for i in range(1, 29):
+        k = f'V{i}'
+        v = float(row[k])
+        if k in scales: v *= float(scales[k])
+        if k in shifts: v += float(shifts[k])
+        v_values[k] = v
+
     return {
         'transaction_id': f'TXN-{transaction_id:08d}',
         'timestamp': time.time(),
         'timestamp_iso': pd.Timestamp.now().isoformat(),
         'Time': float(row['Time']),
-        'Amount': float(row['Amount']),
-        **{f'V{i}': float(row[f'V{i}']) for i in range(1, 29)},
+        'Amount': amount,
+        **v_values,
         'is_fraud_ground_truth': int(row['Class']),
         'merchant_id': f'MERCHANT-{random.randint(1, 1000):04d}',
         'card_last_four': f'{random.randint(1000, 9999)}',
@@ -75,7 +147,7 @@ def build_message(row, transaction_id):
 
 def run_producer():
     start_http_server(PROMETHEUS_PORT)
-    log.info(f"📊 Prometheus on :{PROMETHEUS_PORT} | Sampling: {SAMPLING_MODE}")
+    log.info(f"📊 Prometheus on :{PROMETHEUS_PORT} | Sampling: {SAMPLING_MODE} | Drift config: {DRIFT_CONFIG_PATH}")
 
     df = load_dataset(DATASET_PATH)
     legit_df = df[df['Class']==0]
@@ -83,12 +155,14 @@ def run_producer():
     base_fraud_rate = len(fraud_df)/len(df)
 
     producer = create_producer()
+    drift_ctrl = DriftController(DRIFT_CONFIG_PATH)
 
     sleep_time = 1.0 / TRANSACTIONS_PER_SECOND
     transaction_id = 0
     loop_count = 0
     start_time = time.time()
     last_log_time = start_time
+    last_drift_check = 0
     seq_idx = 0
 
     log.info(f"🚀 Starting | Topic: {KAFKA_TOPIC} | Speed: {TRANSACTIONS_PER_SECOND} tps")
@@ -103,9 +177,16 @@ def run_producer():
                 seq_idx = 0
                 break
 
+            # refresh drift config every ~1s
+            if time.time() - last_drift_check > 1.0:
+                drift_ctrl.refresh()
+                last_drift_check = time.time()
+
             # pick row
             if SAMPLING_MODE == 'random':
-                if random.random() < base_fraud_rate and len(fraud_df) > 0:
+                mult = drift_ctrl.get_fraud_multiplier() if drift_ctrl.is_enabled() else 1.0
+                desired = min(0.5, base_fraud_rate * mult)
+                if random.random() < desired and len(fraud_df) > 0:
                     row = fraud_df.sample(n=1).iloc[0]
                 else:
                     row = legit_df.sample(n=1).iloc[0]
@@ -114,7 +195,7 @@ def run_producer():
                 seq_idx += 1
 
             transaction_id += 1
-            message = build_message(row, transaction_id)
+            message = build_message(row, transaction_id, drift_ctrl)
             key = transaction_id
 
             send_start = time.time()
@@ -132,7 +213,7 @@ def run_producer():
             if now - last_log_time >= 10:
                 actual_tps = transaction_id / (now - start_time)
                 current_rate.set(actual_tps)
-                log.info(f"📈 Sent: {transaction_id:,} | {actual_tps:.1f} tps | Loop: {loop_count}")
+                log.info(f"📈 Sent: {transaction_id:,} | {actual_tps:.1f} tps | Loop: {loop_count} | Drift: {'ON' if drift_ctrl.is_enabled() else 'OFF'}")
                 last_log_time = now
 
             time.sleep(sleep_time)
