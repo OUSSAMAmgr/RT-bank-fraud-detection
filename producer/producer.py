@@ -24,6 +24,7 @@ KAFKA_TOPIC = os.getenv('KAFKA_TOPIC_TRANSACTIONS', 'raw_transactions')
 TRANSACTIONS_PER_SECOND = int(os.getenv('TRANSACTIONS_PER_SECOND', 100))
 DATASET_PATH = os.getenv('DATASET_PATH', '../data/creditcard.csv')
 PROMETHEUS_PORT = int(os.getenv('PROMETHEUS_PORT', 8000))
+SAMPLING_MODE = os.getenv('PRODUCER_SAMPLING_MODE', 'random').lower() # random | sequential
 
 # ── PROMETHEUS ────────────────────────────────────────────────
 transactions_sent = Counter('producer_transactions_sent_total', 'Total sent to Kafka')
@@ -74,9 +75,12 @@ def build_message(row, transaction_id):
 
 def run_producer():
     start_http_server(PROMETHEUS_PORT)
-    log.info(f"📊 Prometheus on :{PROMETHEUS_PORT}")
+    log.info(f"📊 Prometheus on :{PROMETHEUS_PORT} | Sampling: {SAMPLING_MODE}")
 
     df = load_dataset(DATASET_PATH)
+    legit_df = df[df['Class']==0]
+    fraud_df = df[df['Class']==1]
+    base_fraud_rate = len(fraud_df)/len(df)
 
     producer = create_producer()
 
@@ -85,14 +89,30 @@ def run_producer():
     loop_count = 0
     start_time = time.time()
     last_log_time = start_time
+    seq_idx = 0
 
     log.info(f"🚀 Starting | Topic: {KAFKA_TOPIC} | Speed: {TRANSACTIONS_PER_SECOND} tps")
 
     while True:
         loop_count += 1
-        log.info(f"🔄 Loop {loop_count}")
+        if SAMPLING_MODE == 'sequential':
+            log.info(f"🔄 Loop {loop_count} sequential")
+        
+        while True:
+            if SAMPLING_MODE == 'sequential' and seq_idx >= len(df):
+                seq_idx = 0
+                break
 
-        for _, row in df.iterrows():
+            # pick row
+            if SAMPLING_MODE == 'random':
+                if random.random() < base_fraud_rate and len(fraud_df) > 0:
+                    row = fraud_df.sample(n=1).iloc[0]
+                else:
+                    row = legit_df.sample(n=1).iloc[0]
+            else:
+                row = df.iloc[seq_idx]
+                seq_idx += 1
+
             transaction_id += 1
             message = build_message(row, transaction_id)
             key = transaction_id
@@ -117,6 +137,9 @@ def run_producer():
 
             time.sleep(sleep_time)
 
+            if SAMPLING_MODE == 'sequential':
+                continue
+            # random mode is infinite, no inner break
         producer.flush()
 
 if __name__ == '__main__':
