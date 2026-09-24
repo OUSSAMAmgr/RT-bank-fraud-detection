@@ -60,6 +60,15 @@ print(classification_report(y_test, y_pred, target_names=['Legit','Fraud']))
 cm = confusion_matrix(y_test, y_pred)
 print(f"   TN:{cm[0,0]} FP:{cm[0,1]} FN:{cm[1,0]} TP:{cm[1,1]}")
 
+# ── REFERENCE SAMPLE ──
+print("\nSaving reference sample...")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+ref_idx = X_test.sample(n=min(10000, len(X_test)), random_state=42).index
+reference = df.loc[ref_idx, feature_cols].copy()
+reference['fraud_probability'] = model.predict_proba(X_test.loc[ref_idx])[:,1]
+reference.to_parquet(os.path.join(OUTPUT_DIR, 'reference_sample.parquet'), index=False)
+print(f"   Reference {len(reference)} rows -> {OUTPUT_DIR}/reference_sample.parquet")
+
 print("\nTop 10 Important:")
 imp = pd.DataFrame({'feature':feature_cols, 'importance':model.feature_importances_}).sort_values('importance', ascending=False)
 for _, r in imp.head(10).iterrows():
@@ -108,6 +117,8 @@ if MLFLOW_URI:
         mlflow.set_tags({'features_hash': hashlib.md5(",".join(feature_cols).encode()).hexdigest()[:12], 'n_features': len(feature_cols), 'data_hash': file_md5(DATA_PATH) if os.path.exists(DATA_PATH) else 'no-data'})
         mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'scaler.pkl'))
         mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'metadata.json'))
+        if os.path.exists(os.path.join(OUTPUT_DIR, 'reference_sample.parquet')):
+            mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'reference_sample.parquet'))
         mlflow.sklearn.log_model(model, artifact_path='model', registered_model_name=MODEL_NAME)
         run_id = run.info.run_id
     client = MlflowClient()
