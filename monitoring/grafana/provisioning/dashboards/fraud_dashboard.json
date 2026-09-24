@@ -72,6 +72,52 @@
         { "expr": "sum(increase(spark_fraud_score_distribution_bucket{le=\"0.1\"}[5m]))", "legendFormat": "0.0-0.1", "refId": "A" },
         { "expr": "sum(increase(spark_fraud_score_distribution_bucket{le=\"1.0\"}[5m])) - sum(increase(spark_fraud_score_distribution_bucket{le=\"0.9\"}[5m]))", "legendFormat": "0.9-1.0", "refId": "J" }
       ]
+    },
+    { "id": 10, "type": "row", "title": "MODEL DRIFT MONITORING", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 } },
+    {
+      "id": 11, "title": "PSI per Feature (Current vs Training Reference)", "type": "bargauge",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 27 },
+      "fieldConfig": { "defaults": { "decimals": 3, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 0.1 }, { "color": "red", "value": 0.25 }] } }, "overrides": [] },
+      "options": { "orientation": "horizontal", "displayMode": "gradient" },
+      "targets": [{ "expr": "drift_psi", "legendFormat": "{{feature}}", "refId": "A" }]
+    },
+    {
+      "id": 12, "title": "Max PSI Over Time (threshold 0.25)", "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 0.25 }] }, "custom": { "thresholdsStyle": { "mode": "line" } } } },
+      "targets": [
+        { "expr": "drift_max_psi", "legendFormat": "max PSI", "refId": "A" },
+        { "expr": "vector(0.25)", "legendFormat": "threshold 0.25", "refId": "B" }
+      ]
+    },
+    {
+      "id": 13, "title": "Drifted Features (PSI > 0.25)", "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 35 },
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 3 }] } } },
+      "targets": [{ "expr": "drift_features_drifted", "refId": "A" }]
+    },
+    {
+      "id": 14, "title": "Score Drift PSI", "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 35 },
+      "fieldConfig": { "defaults": { "decimals": 3, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 0.1 }, { "color": "red", "value": 0.25 }] } } },
+      "targets": [{ "expr": "drift_score_psi", "refId": "A" }]
+    },
+    {
+      "id": 15, "title": "Drift Window Size", "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 35 },
+      "targets": [{ "expr": "drift_window_size", "refId": "A" }]
+    },
+    {
+      "id": 16, "title": "Drift Injection Active", "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 35 },
+      "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "0": { "text": "OFF" }, "1": { "text": "ON" } } }], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } } },
+      "targets": [{ "expr": "producer_drift_injection_active", "refId": "A" }]
     }
   ]
 }
