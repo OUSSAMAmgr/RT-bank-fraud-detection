@@ -294,6 +294,15 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  drift-webhook:
+    build: ./webhook-bridge
+    container_name: drift-webhook
+    networks: [fraud-network]
+    environment:
+      AIRFLOW_URL: http://airflow-webserver:8080/api/v1/dags/retrain_on_drift/dagRuns
+    ports: ["5005:5005"]
+    restart: unless-stopped
+
 # Add to volumes section (at the bottom of file)
 volumes:
   zookeeper-data:
