@@ -74,6 +74,24 @@ imp = pd.DataFrame({'feature':feature_cols, 'importance':model.feature_importanc
 for _, r in imp.head(10).iterrows():
     print(f"   {r['feature']}: {r['importance']:.4f}")
 
+# ── SHAP ──
+shap_path = os.path.join(OUTPUT_DIR, 'shap_summary.png')
+try:
+    import shap
+    import matplotlib.pyplot as plt
+    print("\nGenerating SHAP summary...")
+    X_sample = X_test.sample(n=min(1000, len(X_test)), random_state=42)
+    explainer = shap.TreeExplainer(model)
+    shap_values = explainer.shap_values(X_sample)
+    plt.figure(figsize=(10,6))
+    shap.summary_plot(shap_values, X_sample, feature_names=feature_cols, show=False, plot_size=(10,6))
+    plt.tight_layout()
+    plt.savefig(shap_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"   SHAP saved -> {shap_path}")
+except Exception as e:
+    print(f"   SHAP failed (optional): {e}")
+
 # ── SAVE + METADATA ──
 print("\nSaving model...")
 precision, recall, f1, _ = precision_recall_fscore_support(y_test, y_pred, average='binary')
@@ -119,6 +137,8 @@ if MLFLOW_URI:
         mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'metadata.json'))
         if os.path.exists(os.path.join(OUTPUT_DIR, 'reference_sample.parquet')):
             mlflow.log_artifact(os.path.join(OUTPUT_DIR, 'reference_sample.parquet'))
+        if os.path.exists(shap_path):
+            mlflow.log_artifact(shap_path)
         mlflow.sklearn.log_model(model, artifact_path='model', registered_model_name=MODEL_NAME)
         run_id = run.info.run_id
     client = MlflowClient()
