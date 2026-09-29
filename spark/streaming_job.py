@@ -221,6 +221,20 @@ model_info = Gauge(
     ['source', 'name', 'version']
 )
 
+shap_explanations_total = Counter(
+    'spark_shap_explanations_total',
+    'Total SHAP explanations computed'
+)
+
+shap_duration = Histogram(
+    'spark_shap_duration_seconds',
+    'Time to compute SHAP per batch',
+    buckets=[
+        .01, .05, .1, .25,
+        .5, 1, 2
+    ]
+)
+
 
 # ═══════════════════════════════════════════════════════════════
 # MODEL MANAGER
@@ -476,7 +490,8 @@ class DatabaseManager:
                 merchant_id VARCHAR(20),
                 card_last_four VARCHAR(4),
                 country VARCHAR(2),
-                processing_time_ms DOUBLE PRECISION
+                processing_time_ms DOUBLE PRECISION,
+                top_reasons TEXT
             );
 
             CREATE TABLE IF NOT EXISTS fraud_alerts (
@@ -486,7 +501,8 @@ class DatabaseManager:
                 fraud_probability DOUBLE PRECISION,
                 amount DOUBLE PRECISION,
                 merchant_id VARCHAR(20),
-                country VARCHAR(2)
+                country VARCHAR(2),
+                top_reasons TEXT
             );
 
             CREATE TABLE IF NOT EXISTS batch_metrics (
@@ -499,6 +515,17 @@ class DatabaseManager:
                 processing_ms DOUBLE PRECISION
             );
         """)
+
+        # For existing databases
+        self.cursor.execute(
+            "ALTER TABLE transactions "
+            "ADD COLUMN IF NOT EXISTS top_reasons TEXT;"
+        )
+
+        self.cursor.execute(
+            "ALTER TABLE fraud_alerts "
+            "ADD COLUMN IF NOT EXISTS top_reasons TEXT;"
+        )
 
         self.conn.commit()
 
@@ -514,9 +541,10 @@ class DatabaseManager:
         try:
 
             execute_batch(self.cursor, """
-                INSERT INTO transactions (transaction_id, amount, fraud_probability, is_fraud_predicted, is_fraud_ground_truth, merchant_id, card_last_four, country, processing_time_ms)
-                VALUES (%(transaction_id)s, %(amount)s, %(fraud_probability)s, %(is_fraud_predicted)s, %(is_fraud_ground_truth)s, %(merchant_id)s, %(card_last_four)s, %(country)s, %(processing_time_ms)s)
+                INSERT INTO transactions (transaction_id, amount, fraud_probability, is_fraud_predicted, is_fraud_ground_truth, merchant_id, card_last_four, country, processing_time_ms, top_reasons)
+                VALUES (%(transaction_id)s, %(amount)s, %(fraud_probability)s, %(is_fraud_predicted)s, %(is_fraud_ground_truth)s, %(merchant_id)s, %(card_last_four)s, %(country)s, %(processing_time_ms)s, %(top_reasons)s)
                 ON CONFLICT (transaction_id) DO UPDATE SET 
+                top_reasons = EXCLUDED.top_reasons, 
                 fraud_probability = EXCLUDED.fraud_probability, 
                 is_fraud_predicted = EXCLUDED.is_fraud_predicted,
                 processed_at = NOW(),
@@ -627,7 +655,8 @@ class AlertProducer:
 
     def send_alert(
         self,
-        transaction: dict
+        transaction: dict,
+        top_reasons=None
     ):
 
         try:
@@ -662,7 +691,10 @@ class AlertProducer:
                         transaction[
                             'fraud_probability'
                         ]
-                    )
+                    ),
+
+                'top_reasons':
+                    top_reasons or {}
             }
 
             self.producer.send(
@@ -866,6 +898,81 @@ def score_features(
 
 
 # ═══════════════════════════════════════════════════════════════
+# SHAP EXPLANATIONS
+# ═══════════════════════════════════════════════════════════════
+
+def explain_high_confidence(
+    high_df,
+    model,
+    scaler,
+    explainer,
+    features,
+    scaled_cols,
+    top_k=3
+):
+
+    if high_df.empty:
+        return {}
+
+    feat = high_df[
+        features
+    ].copy()
+
+    feat[scaled_cols] = (
+        scaler.transform(
+            feat[scaled_cols]
+        )
+    )
+
+    feat = feat[features]
+
+    vals = explainer.shap_values(
+        feat
+    )
+
+    if isinstance(vals, list):
+
+        vals = (
+            vals[1]
+            if len(vals) > 1
+            else vals[0]
+        )
+
+    result = {}
+
+    for idx, (_, row) in enumerate(
+        high_df.iterrows()
+    ):
+
+        row_shap = vals[idx]
+
+        paired = list(
+            zip(
+                features,
+                row_shap
+            )
+        )
+
+        # Important:
+        # rank by absolute SHAP impact,
+        # not raw positive/negative value.
+        top = sorted(
+            paired,
+            key=lambda x: abs(x[1]),
+            reverse=True
+        )[:top_k]
+
+        result[
+            row['transaction_id']
+        ] = {
+            k: float(v)
+            for k, v in top
+        }
+
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════
 # PANDAS UDF FACTORY
 # ═══════════════════════════════════════════════════════════════
 
@@ -971,7 +1078,9 @@ def run_streaming_with_udf(
     spark,
     model_broadcast,
     db_manager,
-    alert_producer
+    alert_producer,
+    explainer,
+    model_manager
 ):
 
     schema = get_transaction_schema()
@@ -1100,7 +1209,9 @@ def run_streaming_with_udf(
                     df,
                     batch_id,
                     db_manager,
-                    alert_producer
+                    alert_producer,
+                    explainer,
+                    model_manager
                 )
         )
         .trigger(
@@ -1126,7 +1237,9 @@ def process_batch_udf(
     batch_df,
     batch_id: int,
     db_manager: DatabaseManager,
-    alert_producer: AlertProducer
+    alert_producer: AlertProducer,
+    explainer,
+    model_manager
 ):
 
     batch_start = time.time()
@@ -1196,6 +1309,52 @@ def process_batch_udf(
             float(score)
         )
 
+    # ── SHAP FOR HIGH CONFIDENCE ──────────────────────────────
+
+    high_conf = pdf[
+        pdf['fraud_probability'] >= 0.9
+    ]
+
+    explanations = {}
+
+    if not high_conf.empty:
+
+        try:
+
+            t0 = time.time()
+
+            explanations = (
+                explain_high_confidence(
+                    high_conf,
+                    model_manager._model,
+                    model_manager._scaler,
+                    explainer,
+                    model_manager.features,
+                    model_manager.scaled,
+                    top_k=3
+                )
+            )
+
+            shap_duration.observe(
+                time.time() - t0
+            )
+
+            shap_explanations_total.inc(
+                len(explanations)
+            )
+
+            log.info(
+                f"   🔍 SHAP computed for "
+                f"{len(explanations)} "
+                f"high-confidence frauds"
+            )
+
+        except Exception as e:
+
+            log.warning(
+                f"   SHAP failed: {e}"
+            )
+
     # ── FRAUD ALERTS → KAFKA ──────────────────────────────────
 
     fraud_rows = pdf[
@@ -1225,7 +1384,11 @@ def process_batch_udf(
 
                 'card_last_four':
                     row['card_last_four']
-            }
+            },
+            top_reasons=
+                explanations.get(
+                    row['transaction_id']
+                )
         )
 
     if fraud_count > 0:
@@ -1251,13 +1414,30 @@ def process_batch_udf(
             high_display.iterrows()
         ):
 
+            reasons = explanations.get(
+                row['transaction_id'],
+                {}
+            )
+
+            reason_str = (
+                ", ".join(
+                    [
+                        f"{k}={v:.3f}"
+                        for k, v in reasons.items()
+                    ]
+                )
+                if reasons
+                else "no SHAP"
+            )
+
             log.info(
                 f"      "
                 f"{row['transaction_id']} | "
                 f"${row['Amount']:.2f} | "
                 f"Score: "
                 f"{row['fraud_probability']:.4f} | "
-                f"{row['country']}"
+                f"{row['country']} | "
+                f"Reasons: {reason_str}"
             )
 
     # ── ALL TRANSACTIONS → POSTGRESQL ─────────────────────────
@@ -1299,7 +1479,18 @@ def process_batch_udf(
                 row['country'],
 
             'processing_time_ms':
-                batch_elapsed_ms
+                batch_elapsed_ms,
+
+            'top_reasons':
+                json.dumps(
+                    explanations.get(
+                        row['transaction_id']
+                    )
+                )
+                if explanations.get(
+                    row['transaction_id']
+                )
+                else None
         }
 
         for _, row in pdf.iterrows()
@@ -1348,6 +1539,20 @@ def main():
             MODEL_PATH,
             SCALER_PATH
         ).load()
+    )
+
+    import shap
+
+    log.info(
+        "🔍 Creating SHAP explainer..."
+    )
+
+    explainer = shap.TreeExplainer(
+        model_manager._model
+    )
+
+    log.info(
+        "✅ SHAP explainer ready"
     )
 
     # ── CONNECT TO POSTGRES ──────────────────────────────────
@@ -1411,7 +1616,9 @@ def main():
         spark,
         model_broadcast,
         db_manager,
-        alert_producer
+        alert_producer,
+        explainer,
+        model_manager
     )
 
     log.info(
