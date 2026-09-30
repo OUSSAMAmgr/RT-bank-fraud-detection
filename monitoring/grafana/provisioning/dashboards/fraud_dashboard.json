@@ -118,6 +118,26 @@
       "gridPos": { "h": 8, "w": 6, "x": 18, "y": 35 },
       "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "0": { "text": "OFF" }, "1": { "text": "ON" } } }], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } } },
       "targets": [{ "expr": "producer_drift_injection_active", "refId": "A" }]
+    },
+
+        { "id": 17, "type": "row", "title": "EXPLAINABILITY (SHAP)", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 } },
+    {
+      "id": 18, "title": "SHAP Explanations Total", "type": "stat",
+      "datasource": { "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 44 },
+      "targets": [{ "expr": "spark_shap_explanations_total", "refId": "A" }]
+    },
+    {
+      "id": 19, "title": "SHAP Rate", "type": "timeseries",
+      "datasource": { "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 44 },
+      "targets": [{ "expr": "rate(spark_shap_explanations_total[5m])", "refId": "A" }]
+    },
+    {
+      "id": 20, "title": "SHAP Latency P95", "type": "timeseries",
+      "datasource": { "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(spark_shap_duration_seconds_bucket[5m])) by (le))", "refId": "A" }]
     }
   ]
 }
